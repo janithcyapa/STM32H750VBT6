@@ -10,7 +10,9 @@
 #include "telemetry_uart.h"
 #include "usb_device.h"
 #include "usbd_cdc_if.h"
+#include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 extern void xPortSysTickHandler(void);
@@ -129,23 +131,86 @@ static void PrintVerificationReport(const SystemStatus_t *status, bool all_ok) {
   CDC_Transmit_FS((uint8_t *)msg, (uint16_t)len);
 }
 
-static void u64_to_str(uint64_t val, char *buf) {
-  if (val == 0) {
-    buf[0] = '0';
-    buf[1] = '\0';
-    return;
+typedef struct {
+  float ref_x_m;
+  float ref_y_m;
+  float ref_theta_rad;
+  float act_x_m;
+  float act_y_m;
+  float act_theta_rad;
+  uint32_t last_rx_tick;
+  uint32_t rx_count;
+  bool has_rx;
+} AgvPose_t;
+
+#define AGV_POSE_VALID_TIMEOUT_MS   1000U
+#define AGV_STREAM_QUIET_TIMEOUT_MS 3000U
+
+/*
+ * Parse Kobuki AGV USB SE(2) line:
+ *   6-field: "ref_x,ref_y,ref_theta,actual_x,actual_y,actual_theta" (m, m, rad, m, m, rad)
+ *   4-field fallback: "ref_x,ref_y,actual_x,actual_y"
+ */
+static bool ParseAgvPoseCsv(const char *line,
+                            float *ref_x, float *ref_y, float *ref_theta,
+                            float *act_x, float *act_y, float *act_theta) {
+  if (!line || line[0] == '\0') {
+    return false;
   }
-  char temp[24];
-  int i = 0;
-  while (val > 0) {
-    temp[i++] = (char)('0' + (val % 10));
-    val /= 10;
+  const char *p = line;
+  while (*p == ' ' || *p == '\t') p++;
+  /* Accept stm_bridge.py TAGGED format ("POSE,rx,ry,rtheta,ax,ay,atheta") as well as RAW */
+  if (strncmp(p, "POSE,", 5) == 0) {
+    p += 5;
   }
-  int j = 0;
-  while (i > 0) {
-    buf[j++] = temp[--i];
+  char *end = NULL;
+  float vals[6];
+  int count = 0;
+
+  while (count < 6) {
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p == '\0') break;
+    vals[count] = strtof(p, &end);
+    if (end == p || !isfinite(vals[count])) {
+      return false;
+    }
+    count++;
+    p = end;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p == ',') {
+      p++;
+    } else if (*p == '\0') {
+      break;
+    } else {
+      return false;
+    }
   }
-  buf[j] = '\0';
+
+  if (count == 6) {
+    *ref_x = vals[0];
+    *ref_y = vals[1];
+    *ref_theta = vals[2];
+    *act_x = vals[3];
+    *act_y = vals[4];
+    *act_theta = vals[5];
+    return true;
+  }
+  if (count == 4) {
+    *ref_x = vals[0];
+    *ref_y = vals[1];
+    *ref_theta = 0.0f;
+    *act_x = vals[2];
+    *act_y = vals[3];
+    *act_theta = 0.0f;
+    return true;
+  }
+  return false;
+}
+
+static int16_t clamp_i16(int32_t v) {
+  if (v > 32767) return 32767;
+  if (v < -32768) return -32768;
+  return (int16_t)v;
 }
 
 static void Task_Main_App(void *pvParameters) {
@@ -154,6 +219,7 @@ static void Task_Main_App(void *pvParameters) {
   SystemStatus_t status = {0};
   bool all_ok = false;
   bool is_recording = false;
+  bool usb_console_verbose = false; // Only print [REC #...] to USB CDC if started via USB CLI
   uint32_t record_seq = 0;
   char active_filename[16] = {0};
   uint16_t active_log_num = 0;
@@ -162,8 +228,9 @@ static void Task_Main_App(void *pvParameters) {
   BMI160_RawData_t gyro = {0};
   BMP280_Data_t baro = {0};
   QMC5883L_Data_t mag = {0};
-  char console_line[320];
-  char csv_line[896];
+  AgvPose_t agv = {0};
+  char console_line[352];
+  char csv_line[512];
 
   // Wait 1.5 seconds for USB CDC host enumeration
   vTaskDelay(pdMS_TO_TICKS(1500));
@@ -175,12 +242,51 @@ static void Task_Main_App(void *pvParameters) {
   uint8_t k1_prev = 0;
   uint8_t k2_prev = 0;
   uint32_t err_blink_tick = 0;
-
-  TickType_t xLastWakeTime = xTaskGetTickCount();
+  uint32_t last_10hz_tick = HAL_GetTick();
 
   while (1) {
-    // 10 Hz Task Loop (100 ms period)
-    vTaskDelayUntil(&xLastWakeTime, pdMS_TO_TICKS(100));
+    // 10 ms fast loop for low-latency wireless SD & AGV commands; 10 Hz sensor/CSV loop below
+    vTaskDelay(pdMS_TO_TICKS(10));
+    uint32_t now_ms = HAL_GetTick();
+
+    // Service wireless commands immediately (10 ms latency for fast Wi-Fi SD transfer!)
+    bool trigger_start = false;
+    bool trigger_stop = false;
+    char wcmd_arg[64] = {0};
+    Telemetry_CmdType_t wcmd = Telemetry_UART_PopCommand(wcmd_arg, sizeof(wcmd_arg));
+    if (wcmd == TELEM_CMD_REC_START && !is_recording) {
+      SD_CSV_WirelessCloseCache();
+      trigger_start = true;
+    } else if (wcmd == TELEM_CMD_REC_STOP && is_recording) {
+      trigger_stop = true;
+    } else if (wcmd == TELEM_CMD_AGV_RAW && wcmd_arg[0] != '\0') {
+      char agv_line[72];
+      int alen = snprintf(agv_line, sizeof(agv_line), "%s\n", wcmd_arg);
+      if (alen > 0 && alen < (int)sizeof(agv_line)) {
+        CDC_Transmit_FS((uint8_t *)agv_line, (uint16_t)alen);
+      }
+    } else if (wcmd == TELEM_CMD_SD_LIST) {
+      SD_CSV_WirelessListFiles();
+    } else if (wcmd == TELEM_CMD_SD_READ && wcmd_arg[0] != '\0') {
+      char *comma = strchr(wcmd_arg, ',');
+      if (comma) {
+        *comma = '\0';
+        uint32_t off = (uint32_t)strtoul(comma + 1, NULL, 10);
+        SD_CSV_WirelessReadBlock(wcmd_arg, off);
+      }
+    } else if (wcmd == TELEM_CMD_SD_DEL && wcmd_arg[0] != '\0') {
+      SD_CSV_WirelessDeleteFile(wcmd_arg);
+    }
+
+    if (!trigger_start && !trigger_stop && (now_ms - last_10hz_tick) < 100U) {
+      continue;
+    }
+    if ((now_ms - last_10hz_tick) >= 100U) {
+      last_10hz_tick += 100U;
+      if ((now_ms - last_10hz_tick) > 250U) {
+        last_10hz_tick = now_ms;
+      }
+    }
 
     // Sample User Pushbuttons
     uint8_t k1_curr = BSP_Button_K1_Read();
@@ -207,68 +313,110 @@ static void Task_Main_App(void *pvParameters) {
 
       all_ok = RunSystemVerification(&status);
       PrintVerificationReport(&status, all_ok);
-      xLastWakeTime = xTaskGetTickCount();
+      last_10hz_tick = HAL_GetTick();
       continue;
     }
-
-    // Flags to start or stop recording (triggered by K2 button OR USB commands)
-    bool trigger_start = false;
-    bool trigger_stop = false;
 
     // Physical button K2: Toggle 10 Hz Recording & SD CSV Log
     if (k2_pressed) {
       if (!is_recording) {
+        SD_CSV_WirelessCloseCache();
         trigger_start = true;
       } else {
         trigger_stop = true;
       }
     }
 
-    // Handle USB CDC Commands from Laptop / Python script
-    if (CDC_HasCommand()) {
+    // Drain ALL pending USB CDC lines (Kobuki RPi 10 Hz pose OR laptop CLI commands)
+    int max_lines_per_tick = 16;
+    while (CDC_HasCommand() && max_lines_per_tick-- > 0) {
       char cmd[128];
-      if (CDC_GetCommand(cmd, sizeof(cmd))) {
-        char *p = cmd;
-        while (*p == ' ' || *p == '\t') p++;
-        size_t clen_cmd = strlen(p);
-        while (clen_cmd > 0 && (p[clen_cmd - 1] == ' ' || p[clen_cmd - 1] == '\r' || p[clen_cmd - 1] == '\n')) {
-          p[--clen_cmd] = '\0';
-        }
+      if (!CDC_GetCommand(cmd, sizeof(cmd))) {
+        break;
+      }
+      char *p = cmd;
+      while (*p == ' ' || *p == '\t') p++;
+      size_t clen_cmd = strlen(p);
+      while (clen_cmd > 0 && (p[clen_cmd - 1] == ' ' || p[clen_cmd - 1] == '\r' || p[clen_cmd - 1] == '\n')) {
+        p[--clen_cmd] = '\0';
+      }
+      if (clen_cmd == 0) {
+        continue;
+      }
 
-        if (strcasecmp(p, "LIST") == 0) {
-          SD_CSV_ListFiles();
-        } else if (strncasecmp(p, "GET ", 4) == 0) {
-          const char *fname = p + 4;
-          while (*fname == ' ') fname++;
-          SD_CSV_DownloadFile(fname);
-        } else if (strncasecmp(p, "DEL ", 4) == 0) {
-          const char *fname = p + 4;
-          while (*fname == ' ') fname++;
-          SD_CSV_DeleteFile(fname);
-        } else if (strcasecmp(p, "STATUS") == 0) {
-          char smsg[80];
-          snprintf(smsg, sizeof(smsg), "[STATUS:%s,VERIFIED:%s,FILE:%s]\r\n",
-                   is_recording ? "RECORDING" : "IDLE",
-                   all_ok ? "OK" : "ERR",
-                   is_recording ? active_filename : "NONE");
-          CDC_Transmit_FS_Blocking((const uint8_t *)smsg, (uint16_t)strlen(smsg), 100);
-        } else if (strcasecmp(p, "START") == 0 || strcasecmp(p, "REC START") == 0) {
-          if (!is_recording) {
-            trigger_start = true;
-          } else {
-            const char *msg = "[ALREADY_RECORDING]\r\n";
-            CDC_Transmit_FS_Blocking((const uint8_t *)msg, (uint16_t)strlen(msg), 100);
-          }
-        } else if (strcasecmp(p, "STOP") == 0 || strcasecmp(p, "REC STOP") == 0) {
-          if (is_recording) {
-            trigger_stop = true;
-          } else {
-            const char *msg = "[NOT_RECORDING]\r\n";
-            CDC_Transmit_FS_Blocking((const uint8_t *)msg, (uint16_t)strlen(msg), 100);
-          }
+      // 1. Check Kobuki AGV real-time SE(2) pose CSV: "ref_x,ref_y,ref_theta,actual_x,actual_y,actual_theta"
+      float rx_m = 0.0f, ry_m = 0.0f, rth = 0.0f, ax_m = 0.0f, ay_m = 0.0f, ath = 0.0f;
+      if (ParseAgvPoseCsv(p, &rx_m, &ry_m, &rth, &ax_m, &ay_m, &ath)) {
+        agv.ref_x_m = rx_m;
+        agv.ref_y_m = ry_m;
+        agv.ref_theta_rad = rth;
+        agv.act_x_m = ax_m;
+        agv.act_y_m = ay_m;
+        agv.act_theta_rad = ath;
+        agv.last_rx_tick = now_ms;
+        agv.rx_count++;
+        agv.has_rx = true;
+        continue;
+      }
+
+      // 2. Laptop / SD Manager CLI commands
+      if (strcasecmp(p, "LIST") == 0) {
+        SD_CSV_ListFiles();
+      } else if (strncasecmp(p, "GET ", 4) == 0) {
+        const char *fname = p + 4;
+        while (*fname == ' ') fname++;
+        SD_CSV_DownloadFile(fname);
+      } else if (strncasecmp(p, "DEL ", 4) == 0) {
+        const char *fname = p + 4;
+        while (*fname == ' ') fname++;
+        SD_CSV_DeleteFile(fname);
+      } else if (strcasecmp(p, "STATUS") == 0) {
+        bool agv_v = agv.has_rx && ((now_ms - agv.last_rx_tick) <= AGV_POSE_VALID_TIMEOUT_MS);
+        char smsg[128];
+        snprintf(smsg, sizeof(smsg), "[STATUS:%s,VERIFIED:%s,FILE:%s,AGV:%s,AGV_RX:%lu]\r\n",
+                 is_recording ? "RECORDING" : "IDLE",
+                 all_ok ? "OK" : "ERR",
+                 is_recording ? active_filename : "NONE",
+                 agv_v ? "LIVE" : "NONE",
+                 (unsigned long)agv.rx_count);
+        CDC_Transmit_FS_Blocking((const uint8_t *)smsg, (uint16_t)strlen(smsg), 100);
+      } else if (strcasecmp(p, "START") == 0 || strcasecmp(p, "REC START") == 0) {
+        if (!is_recording) {
+          usb_console_verbose = true;
+          trigger_start = true;
+        } else {
+          const char *msg = "[ALREADY_RECORDING]\r\n";
+          CDC_Transmit_FS_Blocking((const uint8_t *)msg, (uint16_t)strlen(msg), 100);
+        }
+      } else if (strcasecmp(p, "STOP") == 0 || strcasecmp(p, "REC STOP") == 0) {
+        if (is_recording) {
+          trigger_stop = true;
+        } else {
+          const char *msg = "[NOT_RECORDING]\r\n";
+          CDC_Transmit_FS_Blocking((const uint8_t *)msg, (uint16_t)strlen(msg), 100);
+        }
+      } else if (status.telem_ok &&
+                 (strcmp(p, "PONG") == 0 ||
+                  strncmp(p, "OK,", 3) == 0 ||
+                  strncmp(p, "ERR,", 4) == 0 ||
+                  strncmp(p, "STATUS,", 7) == 0 ||
+                  strncmp(p, "ROS,", 4) == 0 ||
+                  strncmp(p, "ODOM,", 5) == 0 ||
+                  strncmp(p, "PLAN,", 5) == 0 ||
+                  strncmp(p, "LOG,", 4) == 0 ||
+                  strncmp(p, "EVENT,", 6) == 0)) {
+        // Forward stm_bridge.py reply back to UAV ESP32 -> GS Web Dashboard
+        char agv_rep[140];
+        int rlen = snprintf(agv_rep, sizeof(agv_rep), "$FC_AGV,%.118s\r\n", p);
+        if (rlen > 0 && rlen < (int)sizeof(agv_rep)) {
+          Telemetry_UART_Send((const uint8_t *)agv_rep, (uint16_t)rlen);
         }
       }
     }
+
+    bool agv_valid = agv.has_rx && ((now_ms - agv.last_rx_tick) <= AGV_POSE_VALID_TIMEOUT_MS);
+    uint32_t agv_age_ms = agv.has_rx ? (now_ms - agv.last_rx_tick) : 99999U;
+    bool agv_stream_quiet = agv.has_rx && ((now_ms - agv.last_rx_tick) <= AGV_STREAM_QUIET_TIMEOUT_MS);
 
     // Execute recording START
     if (trigger_start) {
@@ -276,14 +424,16 @@ static void Task_Main_App(void *pvParameters) {
         is_recording = true;
         record_seq = 0;
         BSP_LED_On(); // Solid LED ON indicates active recording
-        char start_msg[192];
-        int sl = snprintf(start_msg, sizeof(start_msg),
-                          "\r\n>>> [RECORDING STARTED] File: %s (#%u) <<<\r\n"
-                          "Streaming 10 Hz data to console and writing CSV to SD card...\r\n"
-                          "Press K2 or send 'STOP' to finalize file.\r\n\r\n",
-                          active_filename, active_log_num);
-        CDC_Transmit_FS((uint8_t *)start_msg, (uint16_t)sl);
-      } else {
+        if (usb_console_verbose && !agv_stream_quiet) {
+          char start_msg[192];
+          int sl = snprintf(start_msg, sizeof(start_msg),
+                            "\r\n>>> [RECORDING STARTED] File: %s (#%u) <<<\r\n"
+                            "Streaming 10 Hz synchronized data to SD card...\r\n"
+                            "Press K2 or send 'STOP' to finalize file.\r\n\r\n",
+                            active_filename, active_log_num);
+          CDC_Transmit_FS((uint8_t *)start_msg, (uint16_t)sl);
+        }
+      } else if (usb_console_verbose && !agv_stream_quiet) {
         char err_msg[160];
         int el = snprintf(err_msg, sizeof(err_msg),
                           "\r\n[ERROR] Failed to create CSV file on SD card! Check FAT32 format.\r\n");
@@ -297,15 +447,18 @@ static void Task_Main_App(void *pvParameters) {
       SD_CSV_Logger_Stop(&total_recs);
       is_recording = false;
 
-      char stop_msg[220];
-      int sl = snprintf(stop_msg, sizeof(stop_msg),
-                        "\r\n>>> [RECORDING STOPPED] <<<\r\n"
-                        "File Saved          : %s\r\n"
-                        "Total Records Saved : %lu\r\n"
-                        "File flushed & committed. Safe to unplug SD card.\r\n"
-                        "Press K2 or send 'START' to begin next recording session.\r\n\r\n",
-                        active_filename, (unsigned long)total_recs);
-      CDC_Transmit_FS((uint8_t *)stop_msg, (uint16_t)sl);
+      if (usb_console_verbose && !agv_stream_quiet) {
+        char stop_msg[220];
+        int sl = snprintf(stop_msg, sizeof(stop_msg),
+                          "\r\n>>> [RECORDING STOPPED] <<<\r\n"
+                          "File Saved          : %s\r\n"
+                          "Total Records Saved : %lu\r\n"
+                          "File flushed & committed. Safe to unplug SD card.\r\n"
+                          "Press K2 or send 'START' to begin next recording session.\r\n\r\n",
+                          active_filename, (unsigned long)total_recs);
+        CDC_Transmit_FS((uint8_t *)stop_msg, (uint16_t)sl);
+      }
+      usb_console_verbose = false;
 
       // Restore LED state
       if (all_ok) {
@@ -313,79 +466,123 @@ static void Task_Main_App(void *pvParameters) {
       }
     }
 
-    // Execution branch based on recording state
+    // --- Always sample onboard sensors at 10 Hz for Data Path 2 (Live GS Monitor) ---
+    if (status.imu_ok) {
+      BMI160_ReadRaw(&accel, &gyro);
+    }
+    if (status.baro_ok) {
+      BMP280_Read(&baro);
+    }
+    if (status.mag_ok) {
+      QMC5883L_Read(&mag);
+    }
+
+    // --- Stream AGV Pose ($FC_STATE) + IMU/Baro ($FC_SENS) to Robot ESP32 over UART4 ---
+    if (status.telem_ok) {
+      int32_t act_x_cm = (int32_t)lroundf(agv.act_x_m * 100.0f);
+      int32_t act_y_cm = (int32_t)lroundf(agv.act_y_m * 100.0f);
+      int16_t ref_x_mm = clamp_i16((int32_t)lroundf(agv.ref_x_m * 1000.0f));
+      int16_t ref_y_mm = clamp_i16((int32_t)lroundf(agv.ref_y_m * 1000.0f));
+      int16_t ref_th_mrad = clamp_i16((int32_t)lroundf(agv.ref_theta_rad * 1000.0f));
+      int16_t act_x_mm = clamp_i16((int32_t)lroundf(agv.act_x_m * 1000.0f));
+      int16_t act_y_mm = clamp_i16((int32_t)lroundf(agv.act_y_m * 1000.0f));
+      int16_t act_th_mrad = clamp_i16((int32_t)lroundf(agv.act_theta_rad * 1000.0f));
+
+      uint8_t fc_mode = is_recording ? 1U : 0U;
+      uint8_t fc_flags = (is_recording ? 1U : 0U) | (agv_valid ? 2U : 0U);
+      uint8_t sens_flags = (status.imu_ok ? 1U : 0U) |
+                           (status.baro_ok ? 2U : 0U) |
+                           (agv_valid ? 4U : 0U) |
+                           (is_recording ? 8U : 0U) |
+                           ((status.sd_ok && status.fatfs_ok) ? 16U : 0U);
+      uint16_t sd_rec_u16 = (record_seq > 65535U) ? 65535U : (uint16_t)record_seq;
+
+      int16_t temp_c10 = clamp_i16((int32_t)lroundf(baro.temperature_c * 10.0f));
+      uint32_t press_pa = (baro.pressure_hpa > 0.0f) ? (uint32_t)lroundf(baro.pressure_hpa * 100.0f) : 0U;
+      int32_t alt_cm = (int32_t)lroundf(baro.altitude_m * 100.0f);
+
+      char fc_body[216];
+      snprintf(fc_body, sizeof(fc_body),
+               "FC_STATE,%ld,%ld,0,0,0,0,0,%u,%u",
+               (long)act_x_cm, (long)act_y_cm,
+               (unsigned int)fc_mode, (unsigned int)fc_flags);
+      Telemetry_UART_SendNMEA(fc_body);
+
+      snprintf(fc_body, sizeof(fc_body),
+               "FC_SENS,%d,%d,%d,%d,%d,%d,%d,%lu,%ld,%d,%d,%d,%d,%d,%d,%u,%u,%u",
+               (int)accel.x, (int)accel.y, (int)accel.z,
+               (int)gyro.x, (int)gyro.y, (int)gyro.z,
+               (int)temp_c10, (unsigned long)press_pa, (long)alt_cm,
+               (int)ref_x_mm, (int)ref_y_mm, (int)ref_th_mrad,
+               (int)act_x_mm, (int)act_y_mm, (int)act_th_mrad,
+               (unsigned int)sens_flags,
+               (unsigned int)active_log_num, (unsigned int)sd_rec_u16);
+      Telemetry_UART_SendNMEA(fc_body);
+    }
+
+    // --- Data Path 1: Synchronized 10 Hz SD Card CSV Recorder ---
     if (is_recording) {
       record_seq++;
-      uint32_t now_ms = HAL_GetTick();
 
-      // 1. Read IMU (Accel & Gyro)
-      BMI160_ReadRaw(&accel, &gyro);
-
-      // 2. Read Barometer (Temp, Pressure, Altitude)
-      BMP280_Read(&baro);
-
-      // 3. Read Magnetometer (RAW X, Y, Z)
-      QMC5883L_Read(&mag);
-
-      // 4. Retrieve parsed Telemetry $HL_RAW data snapshot
+      // Retrieve unlogged fresh Telemetry $HL_RAW batch (no stale cloning across rows)
       Telemetry_Data_t telem = {0};
       uint16_t uav_id = 100;
-      bool telem_fresh = Telemetry_UART_GetLatestData(&telem, &uav_id);
+      bool telem_fresh = Telemetry_UART_PopBatchForLog(&telem, &uav_id, 450);
       (void)telem_fresh;
 
-      // Format console summary for active anchors
-      char telem_console[128] = {0};
-      int tc_len = 0;
-      for (int i = 0; i < 5; i++) {
-        if (telem.anchors[i].valid && (now_ms - telem.anchors[i].last_tick < 1500)) {
-          tc_len += snprintf(telem_console + tc_len, sizeof(telem_console) - tc_len,
-                             "A%d:[%ldcm %ddBm] ", i + 1, (long)telem.anchors[i].dist_cm, (int)telem.anchors[i].rssi);
+      // Print console summary only when explicitly started via laptop USB CLI (never spam stm_bridge.py!)
+      if (usb_console_verbose && !agv_stream_quiet) {
+        char telem_console[128] = {0};
+        int tc_len = 0;
+        for (int i = 0; i < TELEMETRY_MAX_ANCHORS; i++) {
+          if (telem.anchors[i].valid) {
+            tc_len += snprintf(telem_console + tc_len, sizeof(telem_console) - tc_len,
+                               "A%d:[%ldcm %ddBm] ", i + 1, (long)telem.anchors[i].dist_cm, (int)telem.anchors[i].rssi);
+          }
         }
-      }
-      if (tc_len == 0) {
-        strncpy(telem_console, "TEL: NO_ANCHOR", sizeof(telem_console) - 1);
+        if (tc_len == 0) {
+          strncpy(telem_console, "TEL: NO_ANCHOR", sizeof(telem_console) - 1);
+        }
+
+        int clen = snprintf(
+            console_line, sizeof(console_line),
+            "[REC #%4lu] T:%6lu | AGV:%s(%.3f,%.3f) | A:[%5d %5d %5d] G:[%5d %5d %5d] | B:[%4.1fC %7.2fhPa %5.1fm] | %s\r\n",
+            (unsigned long)record_seq, (unsigned long)now_ms,
+            agv_valid ? "OK" : "--", agv.act_x_m, agv.act_y_m,
+            accel.x, accel.y, accel.z,
+            gyro.x, gyro.y, gyro.z,
+            baro.temperature_c, baro.pressure_hpa, baro.altitude_m,
+            telem_console);
+        CDC_Transmit_FS((uint8_t *)console_line, (uint16_t)clen);
       }
 
-      // 5. Output ONE unified line per time step to USB CDC Logger
-      int clen = snprintf(
-          console_line, sizeof(console_line),
-          "[REC #%4lu] T:%6lu | A:[%6d %6d %6d] | G:[%5d %5d %5d] | M:[%6d %6d %6d] | B:[%4.1fC %7.2fhPa %5.1fm] | %s\r\n",
-          (unsigned long)record_seq, (unsigned long)now_ms,
-          accel.x, accel.y, accel.z,
-          gyro.x, gyro.y, gyro.z,
-          mag.x, mag.y, mag.z,
-          baro.temperature_c, baro.pressure_hpa, baro.altitude_m,
-          telem_console);
-      CDC_Transmit_FS((uint8_t *)console_line, (uint16_t)clen);
-
-      // 6. Write CSV record with split Anchor 1..5 fields to SD Card File
-      char a_str[5][128];
-      for (int i = 0; i < 5; i++) {
-        if (telem.anchors[i].valid && (now_ms - telem.anchors[i].last_tick < 1500)) {
-          char t1_s[24], t2_s[24], t3_s[24], t4_s[24];
-          u64_to_str(telem.anchors[i].t1_ps, t1_s);
-          u64_to_str(telem.anchors[i].t2_ps, t2_s);
-          u64_to_str(telem.anchors[i].t3_ps, t3_s);
-          u64_to_str(telem.anchors[i].t4_ps, t4_s);
-          snprintf(a_str[i], sizeof(a_str[i]), "%ld,%d,%lu,%s,%s,%s,%s,%ld",
-                   (long)telem.anchors[i].dist_cm, (int)telem.anchors[i].rssi,
-                   (unsigned long)telem.anchors[i].rtt_ps,
-                   t1_s, t2_s, t3_s, t4_s, (long)telem.anchors[i].ppm);
+      // Format compact per-AP fields (dist_cm, rssi, rtt_ps only — no individual t1..t4)
+      char a_str[TELEMETRY_MAX_ANCHORS][40];
+      for (int i = 0; i < TELEMETRY_MAX_ANCHORS; i++) {
+        if (telem.anchors[i].valid) {
+          snprintf(a_str[i], sizeof(a_str[i]), "%ld,%d,%lu",
+                   (long)telem.anchors[i].dist_cm,
+                   (int)telem.anchors[i].rssi,
+                   (unsigned long)telem.anchors[i].rtt_ps);
         } else {
-          // 8 empty columns: 7 commas
-          strncpy(a_str[i], ",,,,,,,", sizeof(a_str[i]) - 1);
+          // 3 empty columns: 2 commas
+          strcpy(a_str[i], ",,");
         }
       }
 
       int rlen = snprintf(
           csv_line, sizeof(csv_line),
-          "%lu,%d,%d,%d,%d,%d,%d,%d,%d,%d,%.2f,%.2f,%.2f,%u,"
+          "%lu,%d,%d,%d,%d,%d,%d,%d,%d,%d,%.2f,%.2f,%.2f,"
+          "%u,%lu,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%u,"
           "%s,%s,%s,%s,%s\r\n",
           (unsigned long)now_ms,
           accel.x, accel.y, accel.z,
           gyro.x, gyro.y, gyro.z,
           mag.x, mag.y, mag.z,
           baro.temperature_c, baro.pressure_hpa, baro.altitude_m,
+          agv_valid ? 1U : 0U, (unsigned long)agv_age_ms,
+          agv.ref_x_m, agv.ref_y_m, agv.ref_theta_rad,
+          agv.act_x_m, agv.act_y_m, agv.act_theta_rad,
           (unsigned int)uav_id,
           a_str[0], a_str[1], a_str[2], a_str[3], a_str[4]);
       (void)rlen;
@@ -413,16 +610,16 @@ int main(void) {
   BSP_LED_Init();
   BSP_Buttons_Init();
 
-  // Initialize Telemetry UART (UART4 on PD1 TX, PD0 RX at 115200 baud)
-  Telemetry_UART_Init(115200);
+  // Initialize Telemetry UART (UART4 on PD1 TX, PD0 RX at 460800 baud)
+  Telemetry_UART_Init(TELEMETRY_UART_BAUDRATE_DEFAULT);
 
   // Initialize Native USB CDC Virtual COM Port
   MX_USB_DEVICE_Init();
 
-  // Create FreeRTOS tasks
+  // Create FreeRTOS tasks (Telemetry Bridge runs higher priority to drain high-speed UART4 cleanly)
   HAL_NVIC_SetPriorityGrouping(NVIC_PRIORITYGROUP_4);
   xTaskCreate(Task_Main_App, "MainApp", 1024, NULL, 2, NULL);
-  xTaskCreate(Task_Telemetry_Bridge, "TelemBridge", 512, NULL, 2, NULL);
+  xTaskCreate(Task_Telemetry_Bridge, "TelemBridge", 512, NULL, 3, NULL);
   vTaskStartScheduler();
 
   while (1) {

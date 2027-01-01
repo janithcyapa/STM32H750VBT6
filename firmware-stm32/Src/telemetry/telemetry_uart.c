@@ -5,21 +5,35 @@
 #include <stdio.h>
 #include <string.h>
 
-#define TELEMETRY_RX_RING_SIZE 512
+#define TELEMETRY_RX_RING_SIZE 2048
 
 static UART_HandleTypeDef huart4 = {0};
 static bool s_telemetry_ready = false;
+static TaskHandle_t s_bridge_task_handle = NULL;
 
 static volatile uint8_t s_rx_ring[TELEMETRY_RX_RING_SIZE];
 static volatile uint16_t s_rx_head = 0;
 static volatile uint16_t s_rx_tail = 0;
 
-static char s_latest_telemetry[160] = "NO_DATA";
+static char s_latest_telemetry[192] = "NO_DATA";
 static volatile uint32_t s_rx_packet_count = 0;
+static volatile uint32_t s_invalid_packet_count = 0;
+static volatile uint32_t s_rx_overflow_count = 0;
 static volatile uint32_t s_last_rx_packet_tick = 0;
 
+typedef struct {
+    Telemetry_Anchor_t items[TELEMETRY_ANCHOR_QUEUE_LEN];
+    uint8_t head;
+    uint8_t tail;
+    uint8_t count;
+} AnchorSampleQueue_t;
+
 static Telemetry_Data_t s_telemetry_data = {0};
+static AnchorSampleQueue_t s_anchor_queues[TELEMETRY_MAX_ANCHORS] = {0};
 static uint16_t s_global_uav_id = 100;
+
+static volatile Telemetry_CmdType_t s_pending_cmd = TELEM_CMD_NONE;
+static char s_pending_cmd_arg[64] = {0};
 
 bool Telemetry_UART_Init(uint32_t baudrate) {
     // 1. Configure Kernel Clock for UART4 (D2PCLK1 / APB1)
@@ -104,7 +118,26 @@ HAL_StatusTypeDef Telemetry_UART_SendString(const char *str) {
     return Telemetry_UART_Send((const uint8_t *)str, (uint16_t)strlen(str));
 }
 
+HAL_StatusTypeDef Telemetry_UART_SendNMEA(const char *body) {
+    if (!s_telemetry_ready || body == NULL || body[0] == '\0') {
+        return HAL_ERROR;
+    }
+    uint8_t cs = 0;
+    for (const char *p = body; *p != '\0'; p++) {
+        cs ^= (uint8_t)(*p);
+    }
+    char frame[224];
+    int len = snprintf(frame, sizeof(frame), "$%s*%02X\r\n", body, (unsigned int)cs);
+    if (len <= 0 || len >= (int)sizeof(frame)) {
+        return HAL_ERROR;
+    }
+    return Telemetry_UART_Send((const uint8_t *)frame, (uint16_t)len);
+}
+
 void UART4_IRQHandler(void) {
+    BaseType_t xHigherPriorityTaskWoken = pdFALSE;
+    bool notify_line = false;
+
     // Check if RXNE flag is set (data ready in RDR)
     if (__HAL_UART_GET_FLAG(&huart4, UART_FLAG_RXNE)) {
         uint8_t byte = (uint8_t)(huart4.Instance->RDR & 0xFF);
@@ -112,6 +145,11 @@ void UART4_IRQHandler(void) {
         if (next_head != s_rx_tail) {
             s_rx_ring[s_rx_head] = byte;
             s_rx_head = next_head;
+        } else {
+            s_rx_overflow_count++;
+        }
+        if (byte == '\n') {
+            notify_line = true;
         }
     }
 
@@ -128,93 +166,194 @@ void UART4_IRQHandler(void) {
     if (__HAL_UART_GET_FLAG(&huart4, UART_FLAG_PE)) {
         __HAL_UART_CLEAR_FLAG(&huart4, UART_CLEAR_PEF);
     }
+
+    if (notify_line && s_bridge_task_handle != NULL &&
+        xTaskGetSchedulerState() == taskSCHEDULER_RUNNING) {
+        vTaskNotifyGiveFromISR(s_bridge_task_handle, &xHigherPriorityTaskWoken);
+        portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
+    }
 }
 
-static uint64_t parse_u64(const char *p, const char **end) {
+static int hex_val(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return -1;
+}
+
+static bool verify_nmea_checksum(const char *line) {
+    const char *star = strchr(line, '*');
+    if (!star) {
+        return true; // Allow legacy un-checksummed lines
+    }
+    int hi = hex_val(star[1]);
+    int lo = hex_val(star[2]);
+    if (hi < 0 || lo < 0) {
+        return false;
+    }
+    uint8_t expected = (uint8_t)((hi << 4) | lo);
+    uint8_t calc = 0;
+    for (const char *q = line + 1; q < star; q++) {
+        calc ^= (uint8_t)(*q);
+    }
+    return calc == expected;
+}
+
+static bool parse_u64_checked(const char *p, const char **end, uint64_t *out) {
     uint64_t val = 0;
+    bool any = false;
     while (*p == ' ') p++;
     while (*p >= '0' && *p <= '9') {
+        any = true;
         val = val * 10 + (uint64_t)(*p - '0');
         p++;
     }
     if (end) *end = p;
-    return val;
+    if (out) *out = val;
+    return any;
 }
 
-static int32_t parse_i32(const char *p, const char **end) {
+static bool parse_i32_checked(const char *p, const char **end, int32_t *out) {
     int32_t sign = 1;
     int32_t val = 0;
+    bool any = false;
     while (*p == ' ') p++;
     if (*p == '-') { sign = -1; p++; }
     else if (*p == '+') { p++; }
     while (*p >= '0' && *p <= '9') {
+        any = true;
         val = val * 10 + (*p - '0');
         p++;
     }
     if (end) *end = p;
-    return val * sign;
+    if (out) *out = val * sign;
+    return any;
 }
 
 void Telemetry_Parse_HL_RAW(const char *line) {
     if (!line || strncmp(line, "$HL_RAW,", 8) != 0) return;
+
+    if (!verify_nmea_checksum(line)) {
+        s_invalid_packet_count++;
+        return;
+    }
+
     const char *p = line + 8;
+    int32_t uav_i32 = 0, anchor_id = 0, dist = 0, rssi_i32 = 0, ppm = 0;
+    uint64_t t1 = 0, t2 = 0, t3 = 0, t4 = 0, rtt_u64 = 0;
 
-    // Field 1: uav_id
-    uint16_t uav_id = (uint16_t)parse_i32(p, &p);
-    if (*p == ',') p++;
-
-    // Field 2: anchor_id (1..5)
-    int32_t anchor_id = parse_i32(p, &p);
-    if (*p == ',') p++;
-    if (anchor_id < 1 || anchor_id > 5) return;
+    if (!parse_i32_checked(p, &p, &uav_i32) || *p != ',') { s_invalid_packet_count++; return; } p++;
+    if (!parse_i32_checked(p, &p, &anchor_id) || *p != ',') { s_invalid_packet_count++; return; } p++;
+    if (anchor_id < 1 || anchor_id > TELEMETRY_MAX_ANCHORS) { s_invalid_packet_count++; return; }
     int idx = (int)(anchor_id - 1);
 
-    // Field 3: t1_ps (uint64)
-    uint64_t t1 = parse_u64(p, &p);
-    if (*p == ',') p++;
+    if (!parse_u64_checked(p, &p, &t1) || *p != ',') { s_invalid_packet_count++; return; } p++;
+    if (!parse_u64_checked(p, &p, &t2) || *p != ',') { s_invalid_packet_count++; return; } p++;
+    if (!parse_u64_checked(p, &p, &t3) || *p != ',') { s_invalid_packet_count++; return; } p++;
+    if (!parse_u64_checked(p, &p, &t4) || *p != ',') { s_invalid_packet_count++; return; } p++;
+    if (!parse_u64_checked(p, &p, &rtt_u64) || *p != ',') { s_invalid_packet_count++; return; } p++;
+    if (!parse_i32_checked(p, &p, &dist) || *p != ',') { s_invalid_packet_count++; return; } p++;
+    if (!parse_i32_checked(p, &p, &rssi_i32) || *p != ',') { s_invalid_packet_count++; return; } p++;
+    if (!parse_i32_checked(p, &p, &ppm)) { s_invalid_packet_count++; return; }
 
-    // Field 4: t2_ps (uint64)
-    uint64_t t2 = parse_u64(p, &p);
-    if (*p == ',') p++;
+    /* Reject zero-placeholder / failed slots cleanly */
+    if (t1 == 0 && t2 == 0 && dist == 0) {
+        return;
+    }
 
-    // Field 5: t3_ps (uint64)
-    uint64_t t3 = parse_u64(p, &p);
-    if (*p == ',') p++;
+    int32_t sf_seq_i32 = 0;
+    int32_t slot_idx_i32 = 0;
+    if (*p == ',') {
+        p++;
+        if (parse_i32_checked(p, &p, &sf_seq_i32) && *p == ',') {
+            p++;
+            parse_i32_checked(p, &p, &slot_idx_i32);
+        }
+    }
 
-    // Field 6: t4_ps (uint64)
-    uint64_t t4 = parse_u64(p, &p);
-    if (*p == ',') p++;
-
-    // Field 7: rtt_ps (uint32)
-    uint32_t rtt = (uint32_t)parse_u64(p, &p);
-    if (*p == ',') p++;
-
-    // Field 8: dist_cm (int32)
-    int32_t dist = parse_i32(p, &p);
-    if (*p == ',') p++;
-
-    // Field 9: rssi (int16)
-    int16_t rssi = (int16_t)parse_i32(p, &p);
-    if (*p == ',') p++;
-
-    // Field 10: ppm (int32)
-    int32_t ppm = parse_i32(p, &p);
+    Telemetry_Anchor_t sample = {0};
+    sample.valid = true;
+    sample.last_tick = HAL_GetTick();
+    sample.uav_id = (uint16_t)uav_i32;
+    sample.anchor_id = (uint8_t)anchor_id;
+    sample.sf_seq = (uint16_t)sf_seq_i32;
+    sample.slot_idx = (uint8_t)slot_idx_i32;
+    sample.t1_ps = t1;
+    sample.t2_ps = t2;
+    sample.t3_ps = t3;
+    sample.t4_ps = t4;
+    sample.rtt_ps = (uint32_t)rtt_u64;
+    sample.dist_cm = dist;
+    sample.rssi = (int16_t)rssi_i32;
+    sample.ppm = ppm;
 
     taskENTER_CRITICAL();
-    s_telemetry_data.anchors[idx].valid = true;
-    s_telemetry_data.anchors[idx].last_tick = HAL_GetTick();
-    s_telemetry_data.anchors[idx].uav_id = uav_id;
-    s_telemetry_data.anchors[idx].anchor_id = (uint8_t)anchor_id;
-    s_telemetry_data.anchors[idx].t1_ps = t1;
-    s_telemetry_data.anchors[idx].t2_ps = t2;
-    s_telemetry_data.anchors[idx].t3_ps = t3;
-    s_telemetry_data.anchors[idx].t4_ps = t4;
-    s_telemetry_data.anchors[idx].rtt_ps = rtt;
-    s_telemetry_data.anchors[idx].dist_cm = dist;
-    s_telemetry_data.anchors[idx].rssi = rssi;
-    s_telemetry_data.anchors[idx].ppm = ppm;
-    s_global_uav_id = uav_id;
+    s_telemetry_data.anchors[idx] = sample;
+    s_global_uav_id = sample.uav_id;
+
+    AnchorSampleQueue_t *q = &s_anchor_queues[idx];
+    if (q->count >= TELEMETRY_ANCHOR_QUEUE_LEN) {
+        /* Drop oldest sample so queue never stalls */
+        q->tail = (uint8_t)((q->tail + 1U) % TELEMETRY_ANCHOR_QUEUE_LEN);
+        q->count--;
+    }
+    q->items[q->head] = sample;
+    q->head = (uint8_t)((q->head + 1U) % TELEMETRY_ANCHOR_QUEUE_LEN);
+    q->count++;
     taskEXIT_CRITICAL();
+}
+
+static void ParseWirelessCmd(const char *pkt) {
+    if (!pkt || strncmp(pkt, "$HL_CMD,", 8) != 0) return;
+    const char *body = pkt + 8;
+
+    /* Strip optional '*XX' checksum if present */
+    char clean[80];
+    strncpy(clean, body, sizeof(clean) - 1);
+    clean[sizeof(clean) - 1] = '\0';
+    char *star = strchr(clean, '*');
+    if (star) *star = '\0';
+
+    taskENTER_CRITICAL();
+    if (strcmp(clean, "REC_START") == 0) {
+        s_pending_cmd = TELEM_CMD_REC_START;
+        s_pending_cmd_arg[0] = '\0';
+    } else if (strcmp(clean, "REC_STOP") == 0) {
+        s_pending_cmd = TELEM_CMD_REC_STOP;
+        s_pending_cmd_arg[0] = '\0';
+    } else if (strncmp(clean, "AGV,", 4) == 0 && clean[4] != '\0') {
+        s_pending_cmd = TELEM_CMD_AGV_RAW;
+        strncpy(s_pending_cmd_arg, clean + 4, sizeof(s_pending_cmd_arg) - 1);
+        s_pending_cmd_arg[sizeof(s_pending_cmd_arg) - 1] = '\0';
+    } else if (strcmp(clean, "SD_LIST") == 0) {
+        s_pending_cmd = TELEM_CMD_SD_LIST;
+        s_pending_cmd_arg[0] = '\0';
+    } else if (strncmp(clean, "SD_READ,", 8) == 0 && clean[8] != '\0') {
+        s_pending_cmd = TELEM_CMD_SD_READ;
+        strncpy(s_pending_cmd_arg, clean + 8, sizeof(s_pending_cmd_arg) - 1);
+        s_pending_cmd_arg[sizeof(s_pending_cmd_arg) - 1] = '\0';
+    } else if (strncmp(clean, "SD_DEL,", 7) == 0 && clean[7] != '\0') {
+        s_pending_cmd = TELEM_CMD_SD_DEL;
+        strncpy(s_pending_cmd_arg, clean + 7, sizeof(s_pending_cmd_arg) - 1);
+        s_pending_cmd_arg[sizeof(s_pending_cmd_arg) - 1] = '\0';
+    }
+    taskEXIT_CRITICAL();
+}
+
+Telemetry_CmdType_t Telemetry_UART_PopCommand(char *arg_out, size_t arg_max) {
+    Telemetry_CmdType_t cmd = TELEM_CMD_NONE;
+    taskENTER_CRITICAL();
+    cmd = s_pending_cmd;
+    if (cmd != TELEM_CMD_NONE) {
+        if (arg_out && arg_max > 0) {
+            strncpy(arg_out, s_pending_cmd_arg, arg_max - 1);
+            arg_out[arg_max - 1] = '\0';
+        }
+        s_pending_cmd = TELEM_CMD_NONE;
+        s_pending_cmd_arg[0] = '\0';
+    }
+    taskEXIT_CRITICAL();
+    return cmd;
 }
 
 static void SaveLatestPacket(const char *pkt) {
@@ -227,8 +366,12 @@ static void SaveLatestPacket(const char *pkt) {
     s_last_rx_packet_tick = HAL_GetTick();
     taskEXIT_CRITICAL();
 
-    // Automatically parse $HL_RAW frames as they arrive
-    Telemetry_Parse_HL_RAW(pkt);
+    // Automatically parse $HL_RAW and $HL_CMD frames as they arrive
+    if (strncmp(pkt, "$HL_CMD,", 8) == 0) {
+        ParseWirelessCmd(pkt);
+    } else {
+        Telemetry_Parse_HL_RAW(pkt);
+    }
 }
 
 void Telemetry_UART_Process(void) {
@@ -298,11 +441,42 @@ bool Telemetry_UART_GetLatestData(Telemetry_Data_t *out, uint16_t *uav_id) {
 
     uint32_t now = HAL_GetTick();
     bool any_fresh = false;
-    for (int i = 0; i < 5; i++) {
-        if (out->anchors[i].valid && (now - out->anchors[i].last_tick < 1500)) {
+    for (int i = 0; i < TELEMETRY_MAX_ANCHORS; i++) {
+        if (out->anchors[i].valid && (now - out->anchors[i].last_tick < 500)) {
             any_fresh = true;
+        } else {
+            out->anchors[i].valid = false;
         }
     }
+    return any_fresh;
+}
+
+bool Telemetry_UART_PopBatchForLog(Telemetry_Data_t *out, uint16_t *uav_id, uint32_t max_age_ms) {
+    if (!out) return false;
+    memset(out, 0, sizeof(*out));
+
+    uint32_t now = HAL_GetTick();
+    bool any_fresh = false;
+
+    taskENTER_CRITICAL();
+    if (uav_id) *uav_id = s_global_uav_id;
+
+    for (int i = 0; i < TELEMETRY_MAX_ANCHORS; i++) {
+        AnchorSampleQueue_t *q = &s_anchor_queues[i];
+        while (q->count > 0) {
+            Telemetry_Anchor_t item = q->items[q->tail];
+            q->tail = (uint8_t)((q->tail + 1U) % TELEMETRY_ANCHOR_QUEUE_LEN);
+            q->count--;
+
+            if (item.valid && (now - item.last_tick) <= max_age_ms) {
+                out->anchors[i] = item;
+                any_fresh = true;
+                break;
+            }
+        }
+    }
+    taskEXIT_CRITICAL();
+
     return any_fresh;
 }
 
@@ -310,33 +484,24 @@ uint32_t Telemetry_UART_GetRxCount(void) {
     return s_rx_packet_count;
 }
 
+uint32_t Telemetry_UART_GetInvalidCount(void) {
+    return s_invalid_packet_count;
+}
+
+uint32_t Telemetry_UART_GetOverflowCount(void) {
+    return s_rx_overflow_count;
+}
+
 void Task_Telemetry_Bridge(void *pvParameters) {
     (void)pvParameters;
-
-    uint32_t hb_count = 0;
-    TickType_t last_hb_tick = xTaskGetTickCount();
-
-    // Small delay before initial active announcement on UART4 TX
-    vTaskDelay(pdMS_TO_TICKS(500));
-    Telemetry_UART_SendString("This is STM32H750 Telemetry UART Ready\r\n");
+    s_bridge_task_handle = xTaskGetCurrentTaskHandle();
 
     while (1) {
-        // 1. Process UART4 RX (PD0) from HiveLink
+        // Drain and parse UART4 RX (PD0) from HiveLink immediately
         Telemetry_UART_Process();
 
-        // 2. Periodic hardcoded heartbeat over PD1 (UART4 TX) every 1000ms (silent to USB)
-        if ((xTaskGetTickCount() - last_hb_tick) >= pdMS_TO_TICKS(1000)) {
-            last_hb_tick = xTaskGetTickCount();
-            hb_count++;
-
-            char hb_msg[96];
-            int hb_len = snprintf(hb_msg, sizeof(hb_msg),
-                                  "[STM32 HEARTBEAT #%lu] Hello from STM32H750 (PD1 TX)!\r\n",
-                                  hb_count);
-            Telemetry_UART_Send((const uint8_t *)hb_msg, (uint16_t)hb_len);
-        }
-
-        vTaskDelay(pdMS_TO_TICKS(10));
+        // Wake immediately on UART4 '\n' notification, or every 10ms fallback
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(10));
     }
 }
 

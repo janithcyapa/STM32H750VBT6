@@ -134,12 +134,7 @@ void BSP_SD_DeInit(void)
 
 bool BSP_SD_ReadSector(uint32_t block_addr, uint8_t *buf)
 {
-    // Brief critical section: polling 512 bytes @ 6.25MHz takes ~80 microseconds.
-    // Disabling interrupts prevents FreeRTOS SysTick or USB from causing FIFO Rx Overrun.
-    __disable_irq();
     HAL_StatusTypeDef status = HAL_SD_ReadBlocks(&hsd1, buf, block_addr, 1, 1000);
-    __enable_irq();
-
     if (status != HAL_OK) {
         return false;
     }
@@ -148,10 +143,7 @@ bool BSP_SD_ReadSector(uint32_t block_addr, uint8_t *buf)
 
 bool BSP_SD_WriteSector(uint32_t block_addr, const uint8_t *buf)
 {
-    __disable_irq();
     HAL_StatusTypeDef status = HAL_SD_WriteBlocks(&hsd1, (uint8_t *)buf, block_addr, 1, 1000);
-    __enable_irq();
-
     if (status != HAL_OK) {
         return false;
     }

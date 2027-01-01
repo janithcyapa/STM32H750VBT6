@@ -44,5 +44,11 @@ bool SD_CSV_ListFiles(void);
 bool SD_CSV_DownloadFile(const char *filename);
 bool SD_CSV_DeleteFile(const char *filename);
 
+/* --- Wireless (UART4 -> HiveLink Wi-Fi) SD Transfer Helpers --- */
+bool SD_CSV_WirelessListFiles(void);
+bool SD_CSV_WirelessReadBlock(const char *filename, uint32_t offset);
+bool SD_CSV_WirelessDeleteFile(const char *filename);
+void SD_CSV_WirelessCloseCache(void);
+
 #endif // SD_CSV_LOGGER_H
 

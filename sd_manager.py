@@ -145,13 +145,18 @@ class STM32SDManager:
         started = False
 
         # Wait for START_FILE response
-        while time.time() - start_time < 3.0:
+        while time.time() - start_time < 6.0:
             line = self.ser.readline().decode("utf-8", errors="replace").strip()
+            if not line:
+                continue
             if line.startswith("[BUSY_RECORDING]"):
                 print("[!] STM32 is currently recording. Stop recording first.")
                 return False
-            if line.startswith(f"[ERR_NOT_FOUND:{filename}]"):
+            if line.startswith(f"[ERR_NOT_FOUND:{filename}]") or line.startswith("[ERR_NOT_FOUND:"):
                 print(f"[!] File '{filename}' not found on SD card.")
+                return False
+            if line.startswith("[ERR_MOUNT_FAILED]"):
+                print("[!] SD card mount failed on STM32.")
                 return False
             if line.startswith(f"[START_FILE:{filename},"):
                 try:

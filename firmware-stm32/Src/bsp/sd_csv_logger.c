@@ -1,6 +1,9 @@
 #include "sd_csv_logger.h"
 #include "ff.h"
+#include "telemetry_uart.h"
 #include "usbd_cdc_if.h"
+#include "FreeRTOS.h"
+#include "task.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -64,14 +67,15 @@ bool SD_CSV_Logger_Start(char *out_filename, size_t filename_size, uint16_t *out
     strncpy(s_current_filename, fname, sizeof(s_current_filename) - 1);
     s_current_filename[sizeof(s_current_filename) - 1] = '\0';
 
-    // 4. Write CSV header line with complete per-anchor telemetry fields
+    // 4. Write CSV header line: IMU + Mag + Baro + Kobuki AGV SE(2) Pose + 5x AP (FTM/RSSI/RTT)
     const char *header =
-        "timestamp_ms,ax,ay,az,gx,gy,gz,mx,my,mz,temp_c,press_hpa,alt_m,uav_id,"
-        "a1_dist_cm,a1_rssi,a1_rtt_ps,a1_t1,a1_t2,a1_t3,a1_t4,a1_ppm,"
-        "a2_dist_cm,a2_rssi,a2_rtt_ps,a2_t1,a2_t2,a2_t3,a2_t4,a2_ppm,"
-        "a3_dist_cm,a3_rssi,a3_rtt_ps,a3_t1,a3_t2,a3_t3,a3_t4,a3_ppm,"
-        "a4_dist_cm,a4_rssi,a4_rtt_ps,a4_t1,a4_t2,a4_t3,a4_t4,a4_ppm,"
-        "a5_dist_cm,a5_rssi,a5_rtt_ps,a5_t1,a5_t2,a5_t3,a5_t4,a5_ppm\r\n";
+        "timestamp_ms,ax,ay,az,gx,gy,gz,mx,my,mz,temp_c,press_hpa,alt_m,"
+        "agv_valid,agv_age_ms,ref_x_m,ref_y_m,ref_theta_rad,act_x_m,act_y_m,act_theta_rad,uav_id,"
+        "a1_dist_cm,a1_rssi,a1_rtt_ps,"
+        "a2_dist_cm,a2_rssi,a2_rtt_ps,"
+        "a3_dist_cm,a3_rssi,a3_rtt_ps,"
+        "a4_dist_cm,a4_rssi,a4_rtt_ps,"
+        "a5_dist_cm,a5_rssi,a5_rtt_ps\r\n";
     UINT bw = 0;
     res = f_write(&s_logfile, header, (UINT)strlen(header), &bw);
     if (res != FR_OK || bw != (UINT)strlen(header)) {
@@ -223,11 +227,12 @@ bool SD_CSV_DownloadFile(const char *filename)
     }
 
     uint32_t fsize = (uint32_t)f_size(&fil);
-    char hdr[80];
+    char hdr[80] __attribute__((aligned(4)));
     int hlen = snprintf(hdr, sizeof(hdr), "[START_FILE:%s,%lu]\r\n", filename, (unsigned long)fsize);
-    CDC_Transmit_FS_Blocking((const uint8_t *)hdr, (uint16_t)hlen, 200);
+    CDC_Transmit_FS_Blocking((const uint8_t *)hdr, (uint16_t)hlen, 500);
 
-    uint8_t chunk[512];
+    // 64-byte chunks match USB CDC FS endpoint packet size with 4-byte hardware alignment
+    static uint8_t chunk[64] __attribute__((aligned(4)));
     UINT br = 0;
     while (!f_eof(&fil)) {
         res = f_read(&fil, chunk, sizeof(chunk), &br);
@@ -240,9 +245,9 @@ bool SD_CSV_DownloadFile(const char *filename)
     f_close(&fil);
     f_mount(NULL, "", 0);
 
-    char foot[80];
+    char foot[80] __attribute__((aligned(4)));
     int flen = snprintf(foot, sizeof(foot), "\r\n[END_FILE:%s]\r\n", filename);
-    CDC_Transmit_FS_Blocking((const uint8_t *)foot, (uint16_t)flen, 200);
+    CDC_Transmit_FS_Blocking((const uint8_t *)foot, (uint16_t)flen, 500);
 
     return true;
 }
@@ -268,5 +273,179 @@ bool SD_CSV_DeleteFile(const char *filename)
         snprintf(resp, sizeof(resp), "[ERR_DELETE:%s]\r\n", filename);
     }
     CDC_Transmit_FS_Blocking((const uint8_t *)resp, (uint16_t)strlen(resp), 100);
+    return (res == FR_OK);
+}
+
+/* ================= Wireless (UART4 -> HiveLink Wi-Fi) SD Transfer ================= */
+
+static bool s_wifi_cache_open = false;
+static FIL s_wifi_fil;
+static char s_wifi_fname[32] = {0};
+static uint32_t s_wifi_fsize = 0;
+
+void SD_CSV_WirelessCloseCache(void)
+{
+    if (s_wifi_cache_open) {
+        f_close(&s_wifi_fil);
+        f_mount(NULL, "", 0);
+        s_wifi_cache_open = false;
+        s_wifi_fname[0] = '\0';
+        s_wifi_fsize = 0;
+    }
+}
+
+static size_t b64_encode(const uint8_t *in, size_t len, char *out)
+{
+    static const char tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t i = 0, j = 0;
+    while (i < len) {
+        uint32_t a = in[i++];
+        uint32_t b = (i < len) ? in[i++] : 0;
+        uint32_t c = (i < len) ? in[i++] : 0;
+        uint32_t triple = (a << 16) | (b << 8) | c;
+        out[j++] = tbl[(triple >> 18) & 0x3F];
+        out[j++] = tbl[(triple >> 12) & 0x3F];
+        out[j++] = tbl[(triple >> 6) & 0x3F];
+        out[j++] = tbl[triple & 0x3F];
+    }
+    size_t mod = len % 3;
+    if (mod == 1) {
+        out[j - 2] = '=';
+        out[j - 1] = '=';
+    } else if (mod == 2) {
+        out[j - 1] = '=';
+    }
+    out[j] = '\0';
+    return j;
+}
+
+bool SD_CSV_WirelessListFiles(void)
+{
+    SD_CSV_WirelessCloseCache();
+    if (s_is_logging) {
+        Telemetry_UART_SendString("$FC_SD,ERR,BUSY_RECORDING\r\n");
+        return false;
+    }
+
+    FRESULT res = f_mount(&s_fatfs, "", 1);
+    if (res != FR_OK) {
+        Telemetry_UART_SendString("$FC_SD,ERR,MOUNT_FAILED\r\n");
+        return false;
+    }
+
+    FF_DIR dir;
+    res = f_opendir(&dir, "");
+    if (res != FR_OK) {
+        f_mount(NULL, "", 0);
+        Telemetry_UART_SendString("$FC_SD,ERR,OPEN_DIR\r\n");
+        return false;
+    }
+
+    Telemetry_UART_SendString("$FC_SD,LIST_BEGIN\r\n");
+    vTaskDelay(pdMS_TO_TICKS(15));
+
+    FILINFO fno;
+    char line[96];
+    while (f_readdir(&dir, &fno) == FR_OK && fno.fname[0] != 0) {
+        if (!(fno.fattrib & AM_DIR)) {
+            char *dot = strrchr(fno.fname, '.');
+            if (dot && (strcasecmp(dot, ".CSV") == 0)) {
+                snprintf(line, sizeof(line), "$FC_SD,FILE,%s,%lu\r\n",
+                         fno.fname, (unsigned long)fno.fsize);
+                Telemetry_UART_SendString(line);
+                vTaskDelay(pdMS_TO_TICKS(15));
+            }
+        }
+    }
+
+    f_closedir(&dir);
+    f_mount(NULL, "", 0);
+    Telemetry_UART_SendString("$FC_SD,LIST_END\r\n");
+    return true;
+}
+
+bool SD_CSV_WirelessReadBlock(const char *filename, uint32_t offset)
+{
+    if (s_is_logging) {
+        SD_CSV_WirelessCloseCache();
+        Telemetry_UART_SendString("$FC_SD,ERR,BUSY_RECORDING\r\n");
+        return false;
+    }
+    if (!filename || filename[0] == '\0') {
+        Telemetry_UART_SendString("$FC_SD,ERR,INVALID_NAME\r\n");
+        return false;
+    }
+
+    if (!s_wifi_cache_open || strcasecmp(s_wifi_fname, filename) != 0) {
+        SD_CSV_WirelessCloseCache();
+        if (f_mount(&s_fatfs, "", 1) != FR_OK) {
+            Telemetry_UART_SendString("$FC_SD,ERR,MOUNT_FAILED\r\n");
+            return false;
+        }
+        if (f_open(&s_wifi_fil, filename, FA_READ) != FR_OK) {
+            f_mount(NULL, "", 0);
+            Telemetry_UART_SendString("$FC_SD,ERR,NOT_FOUND\r\n");
+            return false;
+        }
+        strncpy(s_wifi_fname, filename, sizeof(s_wifi_fname) - 1);
+        s_wifi_fname[sizeof(s_wifi_fname) - 1] = '\0';
+        s_wifi_fsize = (uint32_t)f_size(&s_wifi_fil);
+        s_wifi_cache_open = true;
+    }
+
+    if (offset > s_wifi_fsize) {
+        offset = s_wifi_fsize;
+    }
+    if (f_lseek(&s_wifi_fil, offset) != FR_OK) {
+        SD_CSV_WirelessCloseCache();
+        Telemetry_UART_SendString("$FC_SD,ERR,SEEK_FAILED\r\n");
+        return false;
+    }
+
+    uint8_t raw[180];
+    UINT br = 0;
+    FRESULT r = f_read(&s_wifi_fil, raw, sizeof(raw), &br);
+    if (r != FR_OK) {
+        SD_CSV_WirelessCloseCache();
+        Telemetry_UART_SendString("$FC_SD,ERR,READ_FAILED\r\n");
+        return false;
+    }
+
+    char b64[256];
+    b64_encode(raw, br, b64);
+
+    char out[320];
+    snprintf(out, sizeof(out), "$FC_SD,BLK,%lu,%lu,%s\r\n",
+             (unsigned long)offset, (unsigned long)s_wifi_fsize, b64);
+    Telemetry_UART_SendString(out);
+
+    if (offset + br >= s_wifi_fsize) {
+        SD_CSV_WirelessCloseCache();
+    }
+    return true;
+}
+
+bool SD_CSV_WirelessDeleteFile(const char *filename)
+{
+    SD_CSV_WirelessCloseCache();
+    if (s_is_logging) {
+        Telemetry_UART_SendString("$FC_SD,ERR,BUSY_RECORDING\r\n");
+        return false;
+    }
+    if (!filename || filename[0] == '\0') {
+        Telemetry_UART_SendString("$FC_SD,ERR,INVALID_NAME\r\n");
+        return false;
+    }
+    if (f_mount(&s_fatfs, "", 1) != FR_OK) {
+        Telemetry_UART_SendString("$FC_SD,ERR,MOUNT_FAILED\r\n");
+        return false;
+    }
+    FRESULT res = f_unlink(filename);
+    f_mount(NULL, "", 0);
+
+    char resp[80];
+    snprintf(resp, sizeof(resp), "$FC_SD,%s,%s\r\n",
+             (res == FR_OK) ? "DEL_OK" : "DEL_ERR", filename);
+    Telemetry_UART_SendString(resp);
     return (res == FR_OK);
 }
